@@ -16,7 +16,6 @@
  */
 
 import { readFile } from 'node:fs/promises'
-import { createSocket } from 'node:dgram'
 import { networkInterfaces } from 'node:os'
 import type { GatewayConfig } from '../config/types.ts'
 import { defaultConfig } from '../config/types.ts'
@@ -214,35 +213,53 @@ export function primeLanAddress(): Promise<void> {
       return
     }
 
-    const socket = createSocket('udp4')
-    let settled = false
-    /** 任何路径都只结算一次，且一定 close 掉 socket。 */
-    const finish = (value: string | undefined): void => {
-      if (settled) return
-      settled = true
-      try { socket.close() } catch { /* 已经关了就算了 */ }
-      cachedLanAddress = value
-      resolve()
+    /**
+     * 在所有候选里挑一个「别的机器最可能连得上」的。
+     *
+     * ## 为什么不能用 UDP 选路
+     *
+     * 原来这里做 `connect(8.8.8.8)` 然后读 `socket.address()`，指望内核
+     * 告诉我们「从哪块网卡出去」。在有策略路由的服务器上这会选错：
+     *
+     * ```
+     * ip route get 8.8.8.8
+     *   → via 28.0.0.2 dev Meta src 28.0.0.1   (table 2022)
+     * ```
+     *
+     * 那台机器的 `Meta` 网卡（`28.0.0.1/30`）被策略路由当作默认出口，
+     * 而用户实际访问的是 `ens18` 上的 `10.11.139.143`。于是页面显示
+     * `http://28.0.0.1:8099`——一个用户根本没在用的地址。
+     *
+     * ## 用什么代替：私网优先
+     *
+     * 内网访问场景里，用户填的一定是**私网地址**（`10.x` / `172.16-31.x` /
+     * `192.168.x`）。而 `28.0.0.1` 是**公网**地址——它不是给内网客户端用的。
+     *
+     * 所以按这个顺序挑：
+     * 1. 私网地址（最可能是用户实际在用的）
+     * 2. 都没有时才退回任意非回环地址
+     *
+     * 同为私网时取第一个——`os.networkInterfaces()` 的顺序通常是
+     * 「主网卡在前」，且我们不再依赖选路，不会选到虚拟网卡。
+     */
+    const isPrivate = (address: string): boolean => {
+      const parts = address.split('.').map(Number)
+      if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false
+      const [a, b] = parts
+      // 10.0.0.0/8
+      if (a === 10) return true
+      // 172.16.0.0/12
+      if (a === 172 && b >= 16 && b <= 31) return true
+      // 192.168.0.0/16
+      if (a === 192 && b === 168) return true
+      // 100.64.0.0/10（运营商级 NAT，常见于云主机内网）
+      if (a === 100 && b >= 64 && b <= 127) return true
+      return false
     }
 
-    // 离线时 connect 可能永远不回调——给一个短超时，退回第一个候选。
-    const timer = setTimeout(() => finish(candidates[0]), 300)
-    timer.unref?.()
-
-    socket.once('error', () => {
-      clearTimeout(timer)
-      finish(candidates[0])
-    })
-    socket.connect(80, '8.8.8.8', () => {
-      clearTimeout(timer)
-      try {
-        const local = socket.address()
-        const address = typeof local === 'object' ? local.address : ''
-        finish(candidates.includes(address) ? address : candidates[0])
-      } catch {
-        finish(candidates[0])
-      }
-    })
+    const privateOne = candidates.find(isPrivate)
+    cachedLanAddress = privateOne ?? candidates[0]
+    resolve()
   })
 }
 

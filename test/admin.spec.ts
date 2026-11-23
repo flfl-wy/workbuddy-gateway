@@ -3927,15 +3927,32 @@ describe('Base URL 优先显示本机局域网地址', () => {
     expect(html).not.toContain('http://127.0.0.1:8099</code>')
   })
 
-  it('脚本优先用服务端给的地址，只在占位时退回 location.host', async () => {
+  it('脚本按「非回环优先用 location.host」决策', async () => {
+    /**
+     * 曾经反过来优先服务端探测的地址，结果在一台有多网卡的服务器上选错了：
+     * 策略路由把 `28.0.0.1`（Meta 网卡）当出口，而用户实际访问
+     * `10.11.139.143`。页面显示了一个用户没在用的地址。
+     *
+     * 现在的规则：
+     * 1. 当前访问地址不是回环 → 用它（一定可达）
+     * 2. 是回环 → 用服务端探测的私网地址
+     * 3. 都没有 → 退回当前访问地址
+     */
     const { readFile } = await import('node:fs/promises')
     const code = await readFile(new URL('../src/admin/client-script.ts', import.meta.url), 'utf8')
     const at = code.indexOf('function fillBaseUrls')
-    const fn = code.slice(at, at + 1200)
-    // 判断占位用的是省略号
-    expect(fn).toContain('u2026')
-    // 有真实地址时不覆盖
-    expect(fn).toMatch(/url = current/)
+    expect(at).toBeGreaterThan(-1)
+    const fn = code.slice(at, at + 2000)
+    expect(fn, '要判断是否回环访问').toContain('isLoopbackHost')
+    // 代码里先取 `var host = window.location.host`，再在分支里用它。
+    expect(fn, '要取 location.host').toContain('window.location.host')
+    expect(fn, '非回环分支用当前地址').toMatch(/!isLoopbackHost[\s\S]{0,200}url = window\.location\.protocol \+ '\/\/' \+ host/)
+    /**
+     * 断言**条件表达式里真的用了 served**，不能只查「有没有这个词」——
+     * 上一版只查 `toContain('data-served-host')`，把 `else if (false)`
+     * 这种破坏放过了（词还在，但没参与判断）。
+     */
+    expect(fn, '回环分支必须真的用 served').toMatch(/else if \(served !== ''\)/)
   })
 
   it('探测函数存在且是异步的（UDP 选路只能异步拿）', async () => {
@@ -4149,5 +4166,73 @@ describe('无凭据时仍能启动（部署到新服务器的前提）', () => {
     // 空账号表仍要有扫码登录入口
     expect(html).toContain('gw-login-start')
     expect(html).toContain('扫码登录')
+  })
+})
+
+describe('局域网地址探测：私网优先，不用 UDP 选路', () => {
+  /**
+   * 用户报：「服务器上的接入地址显示的是 http://28.0.0.1:8099」。
+   *
+   * 那台服务器有两块网卡：
+   * - `ens18` 10.11.139.143（用户实际访问的）
+   * - `Meta`  28.0.0.1/30   （策略路由 table 2022 把它当默认出口）
+   *
+   * 原来的实现用 `UDP connect(8.8.8.8)` 读 `socket.address()`，期望内核
+   * 告知出口网卡。但策略路由让内核选了 `Meta`，于是页面显示
+   * `http://28.0.0.1:8099`——用户根本没在用的地址，且它是**公网**地址。
+   *
+   * 改为：**优先私网地址**（10.x / 172.16-31.x / 192.168.x / 100.64-127.x）。
+   * 内网客户端填的一定是私网地址，公网那个不该被选。
+   */
+  it('实现里不再用 UDP 选路', async () => {
+    const { readFile } = await import('node:fs/promises')
+    const source = await readFile(new URL('../src/admin/snapshot.ts', import.meta.url), 'utf8')
+    /**
+     * 剥掉注释再断言——注释里解释「原来用 8.8.8.8 选路」是允许的，
+     * 不剥会把说明文字当成代码（这个坑本项目踩过多次）。
+     */
+    const code = source
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n').map((l: string) => l.trim()).filter((l: string) => !l.startsWith('//')).join('\n')
+    expect(code, '不该再 import dgram').not.toContain("from 'node:dgram'")
+    expect(code, '不该再 connect 8.8.8.8').not.toContain('8.8.8.8')
+  })
+
+  it('按私网优先挑选', async () => {
+    const { readFile } = await import('node:fs/promises')
+    const source = await readFile(new URL('../src/admin/snapshot.ts', import.meta.url), 'utf8')
+    const at = source.indexOf('const isPrivate =')
+    expect(at).toBeGreaterThan(-1)
+    const fn = source.slice(at, at + 900)
+    // 三类私网判定都要在
+    expect(fn, '10.0.0.0/8').toContain('a === 10')
+    expect(fn, '172.16.0.0/12').toContain('b >= 16')
+    expect(fn, '192.168.0.0/16').toMatch(/a === 192 && b === 168/)
+    // 最终优先取私网那个
+    expect(source).toMatch(/candidates\.find\(isPrivate\)/)
+  })
+
+  it('页面渲染也带 data-served-host（供前端回环场景兜底）', () => {
+    const zero = { credit: 0, inputTokens: 0, outputTokens: 0, thinkingTokens: 0, cacheHitTokens: 0, requests: 0 }
+    const html = renderPage({
+      checkin: { autoEnabled: false, hour: 8, checkedToday: 0, totalAccounts: 0 },
+      capability: {
+        allowImages: true, channelPerturbation: 'failure', keepPromptLast: false,
+        usageIdentity: false, stableConversationId: false, cnBase: '', probeModel: '',
+      },
+      generatedAtMs: 1, gateway: { version: 'v', pid: 1, uptimeMs: 1, nodeVersion: 'n' },
+      upstream: { package: 'p', version: '1', chunk: 'c', aliasCount: 1, root: '/' },
+      region: 'cn', switches: { enabled: true, poolMemberCount: 0 }, poolMembers: [],
+      creditsSummary: { measured: 0, failed: 0, total: 0, expiringSoon: 0 },
+      config: {
+        listen: '0.0.0.0:8099', listenIsLoopback: false, entries: [],
+        token: { configured: true, length: 48 }, lanAddress: '10.11.139.143:8099',
+      },
+      models: [], accounts: [],
+      pool: { enabled: true, probeOrigin: 'gateway', probesRead: 0, storePath: '/p', usable: 0, excluded: 0 },
+      spend: { today: zero, day: 'd', recent: [] },
+      routes: [],
+    })
+    expect(html).toMatch(/data-served-host="10\.11\.139\.143:8099"/)
   })
 })

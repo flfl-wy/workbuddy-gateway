@@ -609,32 +609,53 @@ export const SCRIPT = `
    */
   (function fillBaseUrls(){
     /**
-     * Base URL 的 host 从哪来：
+     * Base URL 的 host 怎么定。
      *
-     * 1. **服务端探测到的本机局域网地址**（192.168.1.13:8099）——优先。
-     *    这是「别的机器该填什么」的正确答案：管理员常在本机用 127.0.0.1
-     *    打开页面，那时 location.host 是回环地址，复制给别人连不上。
-     * 2. 服务端拿不到（离线 / 没有非回环网卡）时，退回 location.host。
-     *    它至少保证「你自己能用」。
+     * ## 为什么 location.host 优先
      *
-     * 服务端已经把地址渲染进 data-base-url 了（带着端口），这里只在
-     * 服务端给的是占位（http://…）时才覆盖。
+     * location.host 是**浏览器此刻实际连通的地址**——它一定可达，
+     * 因为请求已经到达了。不管用户填的是内网 IP、域名还是经过反向代理，
+     * 它都是对的。
+     *
+     * ## 服务端探测只在一个场景下有用
+     *
+     * 用户**在本机**用 127.0.0.1 打开页面时，location.host 是回环地址，
+     * 复制给别人连不上。这时才需要服务端探测到的局域网地址。
+     *
+     * ## 曾经反过来优先服务端探测，结果选错了网卡
+     *
+     * 一台服务器上有多个网卡（ens18=10.11.139.143 与 Meta=28.0.0.1），
+     * 服务端用 UDP 选路探到的是 28.0.0.1（策略路由把它当出口），
+     * 而用户实际访问的是 10.11.139.143。页面上显示 http://28.0.0.1:8099
+     * ——一个用户根本没在用、也不一定可达的地址。
+     *
+     * 所以现在的规则是：
+     * 1. 当前访问地址**不是回环** → 就用它（最可信）
+     * 2. 是回环 → 用服务端探测的局域网地址（本机开发场景）
+     * 3. 两者都没有 → 退回当前访问地址
      */
+    var host = window.location.host;
+    var isLoopbackHost = (function(){
+      var name = window.location.hostname;
+      return name === 'localhost' || name === '127.0.0.1' || name === '[::1]' || name === '::1';
+    })();
     var holders = document.querySelectorAll('.gw-copyable[data-path-suffix]');
     for (var i = 0; i < holders.length; i++) {
       var holder = holders[i];
       var suffix = holder.getAttribute('data-path-suffix') || '';
       var code = holder.querySelector('[data-base-url]');
-      var current = code ? code.textContent : '';
+      var served = holder.getAttribute('data-served-host') || '';
       var url;
-      if (current.indexOf('\u2026') === -1) {
-        // 服务端已经给了真实地址（含端口），直接用它。
-        url = current;
+      if (!isLoopbackHost) {
+        // 非回环访问：当前地址就是最可信的。
+        url = window.location.protocol + '//' + host + suffix;
+      } else if (served !== '') {
+        // 回环访问但服务端探测到了局域网地址：用它，别的机器才能连。
+        url = window.location.protocol + '//' + served + suffix;
       } else {
-        // 占位（http://…）→ 用当前访问的地址兜底。
-        url = window.location.protocol + '//' + window.location.host + suffix;
-        if (code) code.textContent = url;
+        url = window.location.protocol + '//' + host + suffix;
       }
+      if (code) code.textContent = url;
       var btn = holder.querySelector('[data-copy]');
       if (btn) {
         btn.setAttribute('data-copy', url);
@@ -738,10 +759,48 @@ export const SCRIPT = `
       }, 2000);
     };
 
+    /**
+     * 纯 HTTP 下的兜底：document.execCommand('copy')。
+     *
+     * ## 为什么必须有这一层
+     *
+     * navigator.clipboard 只在**安全上下文**里可用（HTTPS 或
+     * localhost）。而网关常以 http://<内网IP>:8099 访问——那是
+     * **非安全上下文**，writeText() 必然抛 NotAllowedError。
+     *
+     * 于是部署到服务器后，复制按钮永远走 manual()（选中 + 让用户按
+     * Ctrl+C）。用户报了这一点：「点击复制按钮不能自动复制，而是选中之后
+     * 让我按 ctrl+c」。
+     *
+     * execCommand 虽然已废弃，但它是**非安全上下文里唯一**能真正写入
+     * 剪贴板的方式，所有主流浏览器仍然支持。所以先用它，实在不行再退回
+     * 选中文本。
+     */
+    var execCopy = function(text){
+      try {
+        var area = document.createElement('textarea');
+        area.value = text;
+        // 不能 display:none —— 那样它不可选中，execCommand 会失败。
+        area.style.position = 'fixed';
+        area.style.left = '-9999px';
+        area.setAttribute('readonly', '');
+        document.body.appendChild(area);
+        area.select();
+        area.setSelectionRange(0, text.length);
+        var ok = document.execCommand('copy');
+        document.body.removeChild(area);
+        return ok;
+      } catch {
+        return false;
+      }
+    };
+
+    // 顺序：现代 API → execCommand → 选中文本。
+    var viaExec = function(){ return execCopy(value) ? copied() : manual(); };
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(value).then(copied).catch(manual);
+      navigator.clipboard.writeText(value).then(copied).catch(viaExec);
     } else {
-      manual();
+      viaExec();
     }
   });
 

@@ -259,7 +259,7 @@ export function copyableUrl(suffix: string, lanAddress?: string): string {
    *
    * 初始文本放 `http://…<suffix>` 作为无 JS 时的降级显示。
    */
-  return `<span class="gw-copyable" data-path-suffix="${escapeHtml(suffix)}">
+  return `<span class="gw-copyable" data-path-suffix="${escapeHtml(suffix)}" data-served-host="${escapeHtml(lanAddress ?? '')}">
     <code data-base-url>${lanAddress === undefined ? 'http://…' : `http://${escapeHtml(lanAddress)}`}${escapeHtml(suffix)}</code>
     <button type="button" class="gw-copy-icon" data-copy="" data-copy-from="sibling-code"
       title="复制" aria-label="复制">
