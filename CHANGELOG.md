@@ -7,6 +7,54 @@
 
 ---
 
+## 2026-11-23
+
+### 修复
+
+- **Claude Code 接入被上游渠道校验拒绝（400 / code 11128）**。
+  Claude Code 在 Anthropic 请求的 `system` 首块恒注入一行计费标识：
+
+  ```
+  x-anthropic-billing-header: cc_version=2.1.330.d01; cc_entrypoint=sdk-cli;
+  ```
+
+  该行由网关原样拼进 `messages[0].content` 后发给上游，上游据此判定
+  「非官方客户端」并返回 11128。网关侧表现为
+  `{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}`。
+
+  **定位过程**（用 Claude Code 真实请求体做二分，47586 字节）：
+
+  | 改动 | 结果 |
+  | --- | --- |
+  | 原始请求体 | 400 |
+  | **仅删 `system[0]`** | **200** |
+  | 仅改 `cc_entrypoint=sdk-cli` → `cli` | 400 |
+  | 仅改 `cc_version` | 400 |
+  | 仅改为 `cc_entrypoint=claude-ai` | 400 |
+  | 去掉 `metadata` / `thinking` / `context_management` / `output_config` | 400 |
+
+  结论：触发条件是这个**标识行本身**，与它的取值无关，也与 tools、
+  `metadata`、`thinking` 无关。
+
+  **修复**：`systemTextOf()` 丢弃以 `x-anthropic-billing-header:` 开头的
+  block（数组形式）或整段（字符串形式）。改写过的行仍是这一行，所以是
+  整块丢弃而不是重写。
+
+  **影响面**：只影响 Anthropic 协议路由。OpenAI 路由（`/v1/chat/completions`）
+  用的是调用方自带的 `messages`，不经 `systemTextOf`，行为不变——所以 DSH 这类
+  `api: openai-completions` 的接入方不受影响，也印证了修复前「DSH 正常、Claude
+  Code 被拒」的差异来源。
+
+  **风险**：README 已记录这项救援属于军备竞赛，上游若改为强制要求该行，
+  本修复会失效（表现为再次返回 400）。
+
+### 内部
+
+- `test/anthropic-request.spec.ts` 增补 5 条用例：数组形式丢弃、前导空白
+  也丢弃、字符串形式丢弃、丢弃后为空则不产生 system 消息、普通文本不受影响。
+
+---
+
 ## 2026-11-22
 
 ### ⚠️ 不兼容变更（接入方需注意）

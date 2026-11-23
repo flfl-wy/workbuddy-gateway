@@ -53,6 +53,38 @@ describe('system 处理', () => {
   it('systemTextOf 对 undefined 返回 undefined', () => {
     expect(systemTextOf(undefined)).toBeUndefined()
   })
+
+  /**
+   * Claude Code 的计费标识行必须被丢弃，否则上游渠道校验直接 400 / 11128。
+   * 依据是 2026-11 用真实请求体做的二分：只有删掉这一块才变 200。
+   */
+  it('丢弃 Claude Code 的 x-anthropic-billing-header 块', () => {
+    const BILLING = 'x-anthropic-billing-header: cc_version=2.1.330.d01; cc_entrypoint=sdk-cli;'
+    const out = toOpenAIRequest(
+      base({ system: [{ type: 'text', text: BILLING }, { type: 'text', text: '你是助手' }] }),
+    )
+    expect(out.messages[0]).toEqual({ role: 'system', content: '你是助手' })
+  })
+
+  it('标识行前有空白也照样丢弃', () => {
+    const BILLING = '  x-anthropic-billing-header: cc_version=2.1.330.d01; cc_entrypoint=cli;'
+    expect(systemTextOf([{ type: 'text', text: BILLING }])).toBe('')
+  })
+
+  it('标识行是字符串形式时也丢弃', () => {
+    expect(systemTextOf('x-anthropic-billing-header: cc_version=2.1.330.d01;')).toBe('')
+  })
+
+  it('丢弃标识行后只剩空 system 时不产生 system 消息', () => {
+    const BILLING = 'x-anthropic-billing-header: cc_version=2.1.330.d01;'
+    const out = toOpenAIRequest(base({ system: [{ type: 'text', text: BILLING }] }))
+    expect(out.messages.some(message => message.role === 'system')).toBe(false)
+  })
+
+  it('普通 system 文本不受影响', () => {
+    const out = toOpenAIRequest(base({ system: [{ type: 'text', text: 'x-anthropic 不是标识行' }] }))
+    expect(out.messages[0]).toEqual({ role: 'system', content: 'x-anthropic 不是标识行' })
+  })
 })
 
 describe('工具定义', () => {

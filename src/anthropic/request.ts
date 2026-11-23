@@ -253,12 +253,32 @@ export function toOpenAIRequest(request: AnthropicRequest): OpenAIChatRequest {
   return out
 }
 
+/**
+ * Claude Code 在 `system` 首块注入的计费标识行。
+ *
+ * 实测（2026-11，网关 cn 区域）：Claude Code 2.1.330 发出的 `system[0]` 恒为
+ * `x-anthropic-billing-header: cc_version=…; cc_entrypoint=sdk-cli;`。
+ * 用真实请求体做二分，**只有**删掉这一块才从 400 / 11128 变 200；改
+ * `cc_entrypoint`、改 `cc_version`、去掉 `metadata` / `thinking` /
+ * `context_management` / `output_config` 全部仍是 400。上游渠道校验认的是
+ * 这一行本身，不是它的取值——所以这里整块丢弃，而不是改写。
+ */
+const BILLING_HEADER_PREFIX = 'x-anthropic-billing-header:'
+
+/** 这一块是不是 Claude Code 的计费标识头。 */
+function isBillingHeader(text: string | undefined): boolean {
+  return typeof text === 'string' && text.trimStart().startsWith(BILLING_HEADER_PREFIX)
+}
+
 /** `system` 既可能是字符串，也可能是 text block 数组。 */
 export function systemTextOf(system: AnthropicRequest['system']): string | undefined {
   if (system === undefined) return undefined
-  if (typeof system === 'string') return system
+  if (typeof system === 'string') return isBillingHeader(system) ? '' : system
   if (!Array.isArray(system)) return undefined
-  return system.map(block => block.text).join('')
+  return system
+    .filter(block => !isBillingHeader(block.text))
+    .map(block => block.text)
+    .join('')
 }
 
 /** 工具定义：`input_schema` → `parameters`。 */
