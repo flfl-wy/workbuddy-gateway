@@ -986,28 +986,57 @@ async function probeRequest(req: IncomingMessage, res: ServerResponse, deps: Adm
     `model=${modelId}，每账号约 25k token，会真实消耗积分`)
 
   const results: Record<string, ProbeResult> = {}
-  let totalCredit = 0
+  /** 本轮探测的累计用量。全是**真实消耗**，必须进账本。 */
+  const total = { credit: 0, inputTokens: 0, outputTokens: 0, thinkingTokens: 0, cacheHitTokens: 0 }
   for (const entry of targets) {
     const result = await probeOne({ runtime: deps.runtime, accountId: entry.id, modelId })
     results[entry.id] = result
-    if (result.creditSpent !== undefined) totalCredit += result.creditSpent
+    total.credit += result.creditSpent ?? 0
+    total.inputTokens += result.inputTokens ?? 0
+    total.outputTokens += result.outputTokens ?? 0
+    total.thinkingTokens += result.thinkingTokens ?? 0
+    total.cacheHitTokens += result.cacheHitTokens ?? 0
   }
   deps.probeRepo.setMany(results)
-  deps.spend?.record({ credit: totalCredit })
+  /**
+   * 记账：**积分与 token 一起记**。
+   *
+   * 原来这里只传了 `{ credit: totalCredit }`——探测的 token 完全没进账本。
+   * 于是页面上「当日消耗积分」含探测、「当日消耗 Token」不含，两个数口径
+   * 不一致，而且 Token 偏小（每次探测约 25k 输入 token）。
+   */
+  deps.spend?.record({
+    credit: total.credit,
+    inputTokens: total.inputTokens,
+    outputTokens: total.outputTokens,
+    thinkingTokens: total.thinkingTokens,
+    cacheHitTokens: total.cacheHitTokens,
+  })
 
   const summary = Object.values(results).reduce<Record<string, number>>((acc, result) => {
     acc[result.outcome] = (acc[result.outcome] ?? 0) + 1
     return acc
   }, {})
   deps.journal?.info('account',
-    `探测完成：${targets.length} 个账号${totalCredit > 0 ? `，消耗 ${totalCredit.toFixed(2)} 积分` : ''}`,
+    `探测完成：${targets.length} 个账号`
+      + (total.credit > 0 ? `，消耗 ${total.credit.toFixed(2)} 积分` : '')
+      + (total.inputTokens + total.outputTokens > 0
+        ? `，${String(total.inputTokens + total.outputTokens)} token`
+        : ''),
     Object.entries(summary).map(([k, v]) => `${k}=${String(v)}`).join('，'))
 
   json(res, 200, {
     ok: true,
     model: modelId,
     probed: targets.length,
-    creditSpent: Number(totalCredit.toFixed(4)),
+    creditSpent: Number(total.credit.toFixed(4)),
+    /** 本轮探测消耗的 token（输入 / 输出 / 思考 / 缓存命中）。 */
+    tokens: {
+      input: total.inputTokens,
+      output: total.outputTokens,
+      thinking: total.thinkingTokens,
+      cacheHit: total.cacheHitTokens,
+    },
     summary,
     results: targets.map(entry => {
       const result = results[entry.id]

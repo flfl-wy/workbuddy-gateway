@@ -79,6 +79,16 @@ export interface ProbeResult {
   /** 这次探测消耗的积分（上游报的 credit）。 */
   creditSpent?: number
   /**
+   * 这次探测消耗的 token（输入 / 输出 / 思考 / 缓存命中）。
+   *
+   * **探测会真实消耗 token**（约 25k 输入），所以这些数必须进账本——否则
+   * 「当日消耗积分」含探测、「当日消耗 Token」不含，两个数口径不一致。
+   */
+  inputTokens?: number
+  outputTokens?: number
+  thinkingTokens?: number
+  cacheHitTokens?: number
+  /**
    * 用哪个模型探测的。
    *
    * **必须记录**：限流是**按模型**判定的——同一个账号用 flash 探测可能 `ok`，
@@ -234,12 +244,93 @@ export function classifyProbe(input: {
   return { outcome: 'failed' }
 }
 
-/** 从 SSE 流里取出 `usage.credit`（这次探测花了多少）。 */
+/**
+ * 从 SSE 流里取出 `usage.credit`（这次探测花了多少）。
+ *
+ * 保留这个窄接口是因为探测的**判定**只关心「花没花钱」（免费模型 ×0）。
+ * 但记账需要完整的 token，所以另给了 {@link usageOfStream}。
+ */
 export function creditOfStream(text: string): number | undefined {
   const match = /"credit"\s*:\s*(-?[0-9]*\.?[0-9]+)/u.exec(text)
   if (match === null) return undefined
   const value = Number(match[1])
   return Number.isFinite(value) ? value : undefined
+}
+
+/** 探测消耗的完整用量（与推理请求同一套字段）。 */
+export interface ProbeUsage {
+  credit?: number
+  inputTokens?: number
+  outputTokens?: number
+  thinkingTokens?: number
+  cacheHitTokens?: number
+}
+
+/**
+ * 从 SSE 流里取出**完整** usage。
+ *
+ * ## 为什么之前漏了 token
+ *
+ * 原来只有一个 `creditOfStream`——用正则抓 `"credit":`。于是探测消耗的
+ * **积分**进了账本，但**token 完全没记**。用户报「探测模型消耗的 token
+ * 好像没有统计到当日消耗中」就是这个。
+ *
+ * 实测一次探测约 25k 输入 token，而页面上的「当日消耗 Token」不含它
+ * ——数字偏小，且和「当日消耗积分」的口径不一致（积分含探测、token 不含）。
+ *
+ * ## 怎么取
+ *
+ * 按 OpenAI 形状找 `usage` 对象。上游把 usage 放在**最后一帧**，所以扫描
+ * 所有 `data:` 行、取最后一个带 `usage` 的。不能简单正则——那是字符串匹配，
+ * 容易抓到 message 里恰好出现的 `"credit"` 字样（`creditOfStream` 就有这个
+ * 隐患，但它只用于「是不是免费模型」的粗判断，影响小）。
+ */
+export function usageOfStream(text: string): ProbeUsage {
+  const out: ProbeUsage = {}
+  const assign = (usage: Record<string, unknown>): void => {
+    const num = (v: unknown): number | undefined =>
+      typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined
+    const credit = num(usage.credit)
+    const inputTokens = num(usage.prompt_tokens)
+    const outputTokens = num(usage.completion_tokens)
+    /**
+     * 思考 token 有两个来源（标准位置与非标准字段），取有值的那个。
+     * 与 `openai/routes.ts` 的 `normalizeUsage` 同一套规则。
+     */
+    const details = usage.completion_tokens_details
+    const reasoningFromDetails = typeof details === 'object' && details !== null
+      ? num((details as Record<string, unknown>).reasoning_tokens)
+      : undefined
+    const thinkingTokens = reasoningFromDetails ?? num(usage.completion_thinking_tokens)
+    const cacheHitTokens = num(usage.prompt_cache_hit_tokens)
+      ?? (typeof usage.prompt_tokens_details === 'object' && usage.prompt_tokens_details !== null
+        ? num((usage.prompt_tokens_details as Record<string, unknown>).cached_tokens)
+        : undefined)
+    if (credit !== undefined) out.credit = credit
+    if (inputTokens !== undefined) out.inputTokens = inputTokens
+    if (outputTokens !== undefined) out.outputTokens = outputTokens
+    if (thinkingTokens !== undefined) out.thinkingTokens = thinkingTokens
+    if (cacheHitTokens !== undefined) out.cacheHitTokens = cacheHitTokens
+  }
+
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim()
+    if (!line.startsWith('data: ')) continue
+    const payload = line.slice(6)
+    if (payload === '[DONE]') continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(payload)
+    } catch {
+      continue
+    }
+    if (typeof parsed !== 'object' || parsed === null) continue
+    const usage = (parsed as Record<string, unknown>).usage
+    if (typeof usage === 'object' && usage !== null) {
+      assign(usage as Record<string, unknown>)
+    }
+  }
+  return out
 }
 
 /** 探测结果存储：`账号 id → 结果`。 */
@@ -310,7 +401,14 @@ export async function probeOne(options: {
       retryAfter: answer.retryAfter,
       nowMs,
     })
-    const credit = answer.ok ? creditOfStream(body) : undefined
+    /**
+     * 解析完整 usage（不只是 credit）。
+     *
+     * 原来只取 `credit`，导致探测消耗的 **token 完全没进账本**。实测一次
+     * 探测约 25k 输入 token，累积起来不是小数目。
+     */
+    const usage = answer.ok ? usageOfStream(body) : {}
+    const credit = answer.ok ? (usage.credit ?? creditOfStream(body)) : undefined
 
     return {
       outcome: classified.outcome,
@@ -321,6 +419,10 @@ export async function probeOne(options: {
       ...(classified.retryAtMs === undefined ? {} : { retryAtMs: classified.retryAtMs }),
       ...(classified.retrySource === undefined ? {} : { retrySource: classified.retrySource }),
       ...(credit === undefined ? {} : { creditSpent: credit }),
+      ...(usage.inputTokens === undefined ? {} : { inputTokens: usage.inputTokens }),
+      ...(usage.outputTokens === undefined ? {} : { outputTokens: usage.outputTokens }),
+      ...(usage.thinkingTokens === undefined ? {} : { thinkingTokens: usage.thinkingTokens }),
+      ...(usage.cacheHitTokens === undefined ? {} : { cacheHitTokens: usage.cacheHitTokens }),
       ...(answer.ok ? {} : { message: body.slice(0, 300) }),
     }
   } catch (error) {
