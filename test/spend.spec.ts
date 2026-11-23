@@ -244,3 +244,66 @@ describe('token 统计与缓存命中率', () => {
     }
   })
 })
+
+describe('record 的 requests 次数（批量操作要能记 N 次）', () => {
+  /**
+   * 用户报：「探测了 18 个账号，消耗 0.9 积分，但请求只有一次」。
+   *
+   * 根因：探测循环发 N 次真实请求，最后**合并成一次** `record()` 调用；
+   * 而 `record()` 无条件 `requests + 1`。于是 N 次只记 1 次——
+   * 积分与 token 是对的，请求次数严重偏小。
+   */
+  it('不传 requests 时按 1 次算（默认行为不变）', async () => {
+    const base = await dir()
+    try {
+      const store = new SpendLedgerStore(join(base, 's.json'))
+      const now = new Date(2026, 10, 23, 12, 0).getTime()
+      store.record({ credit: 0.05, inputTokens: 25023 }, now)
+      expect(store.today(now).requests).toBe(1)
+      await store.flush()
+    } finally {
+      await rm(base, { recursive: true, force: true })
+    }
+  })
+
+  it('传 requests=N 时累计 N 次', async () => {
+    const base = await dir()
+    try {
+      const store = new SpendLedgerStore(join(base, 's.json'))
+      const now = new Date(2026, 10, 23, 12, 0).getTime()
+      store.record({ credit: 0.9, inputTokens: 450414, requests: 18 }, now)
+      expect(store.today(now).requests, '18 次探测记 18 次').toBe(18)
+      await store.flush()
+    } finally {
+      await rm(base, { recursive: true, force: true })
+    }
+  })
+
+  it('requests 为 0 / 负数 / 非数字时退回 1（不出现「有消耗但无请求」）', async () => {
+    const base = await dir()
+    try {
+      const store = new SpendLedgerStore(join(base, 's.json'))
+      const now = new Date(2026, 10, 23, 12, 0).getTime()
+      store.record({ credit: 0.1, requests: 0 }, now)
+      store.record({ credit: 0.1, requests: -5 }, now)
+      store.record({ credit: 0.1, requests: 'x' }, now)
+      expect(store.today(now).requests, '三次都按 1 次算').toBe(3)
+      await store.flush()
+    } finally {
+      await rm(base, { recursive: true, force: true })
+    }
+  })
+
+  it('小数次数向下取整', async () => {
+    const base = await dir()
+    try {
+      const store = new SpendLedgerStore(join(base, 's.json'))
+      const now = new Date(2026, 10, 23, 12, 0).getTime()
+      store.record({ credit: 0.1, requests: 4.9 }, now)
+      expect(store.today(now).requests).toBe(4)
+      await store.flush()
+    } finally {
+      await rm(base, { recursive: true, force: true })
+    }
+  })
+})

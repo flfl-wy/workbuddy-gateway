@@ -127,3 +127,26 @@ describe('探测路径把 token 记进账本', () => {
     }
   })
 })
+
+describe('探测记账传真实请求次数', () => {
+  /**
+   * 「探测 18 个账号花了 0.9 积分，但请求只有一次」——requests 必须显式传。
+   */
+  it('记账调用带 requests: targets.length', async () => {
+    const { readFile } = await import('node:fs/promises')
+    const source = await readFile(new URL('../src/admin/routes.ts', import.meta.url), 'utf8')
+    const at = source.indexOf('deps.probeRepo.setMany(results)')
+    expect(at).toBeGreaterThan(-1)
+    const block = source.slice(at, at + 1200)
+    expect(block, '必须显式传请求次数').toContain('requests: targets.length')
+  })
+
+  it('用 targets.length 而不是成功数（失败的请求也真实发生）', async () => {
+    const { readFile } = await import('node:fs/promises')
+    const source = await readFile(new URL('../src/admin/routes.ts', import.meta.url), 'utf8')
+    const at = source.indexOf('deps.probeRepo.setMany(results)')
+    const block = source.slice(at, at + 1200)
+    // 不该只数 outcome === 'ok' 的
+    expect(block, '不能只记成功的').not.toMatch(/requests:\s*\w*[Ss]uccess/)
+  })
+})

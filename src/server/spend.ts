@@ -183,6 +183,24 @@ export class SpendLedgerStore {
     outputTokens?: unknown
     thinkingTokens?: unknown
     cacheHitTokens?: unknown
+    /**
+     * 这一笔代表**几次请求**。默认 1。
+     *
+     * ## 为什么需要它
+     *
+     * 批量操作（如「探测所有账号」）是循环发 N 次真实请求、最后合并记一笔。
+     * 原来 `record` 无条件 `requests + 1`，于是 **N 次请求只记 1 次**——
+     * 页面上「请求次数」严重偏小，而积分与 token 却是对的，
+     * 两者口径不一致。
+     *
+     * 修法有两个方向：
+     * - 循环内逐个记账：N 次写盘，且每次都要重新序列化
+     * - **本方案**：一笔带次数，一次写盘
+     *
+     * 后者的前提是「这一批请求对账本而言是可合并的」——探测确实如此
+     * （同一时刻、同一模型、同一账号集合）。
+     */
+    requests?: unknown
   }, nowMs = Date.now()): void {
     const num = (v: unknown): number =>
       typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0
@@ -191,6 +209,13 @@ export class SpendLedgerStore {
     const outputTokens = num(usage.outputTokens)
     const thinkingTokens = num(usage.thinkingTokens)
     const cacheHitTokens = num(usage.cacheHitTokens)
+    /**
+     * 次数：显式给了就用它（向下取整、至少 1），否则按 1 次算。
+     *
+     * 不取 0——「记了一笔但算 0 次请求」会让「有消耗但没请求」这种
+     * 自相矛盾的状态出现在账本里。
+     */
+    const requestCount = Math.max(1, Math.floor(num(usage.requests) || 1))
 
     // 全零 = 上游没给 usage，不记（避免把「没数据」记成一次请求）。
     if (credit === 0 && inputTokens === 0 && outputTokens === 0 && cacheHitTokens === 0) return
@@ -203,7 +228,7 @@ export class SpendLedgerStore {
       outputTokens: today.outputTokens + outputTokens,
       thinkingTokens: today.thinkingTokens + thinkingTokens,
       cacheHitTokens: today.cacheHitTokens + cacheHitTokens,
-      requests: today.requests + 1,
+      requests: today.requests + requestCount,
     }
     this.ledger.updatedAtMs = nowMs
     this.prune()

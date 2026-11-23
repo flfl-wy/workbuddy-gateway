@@ -1005,12 +1005,23 @@ async function probeRequest(req: IncomingMessage, res: ServerResponse, deps: Adm
    * 于是页面上「当日消耗积分」含探测、「当日消耗 Token」不含，两个数口径
    * 不一致，而且 Token 偏小（每次探测约 25k 输入 token）。
    */
+  /**
+   * 记账：积分 / token / **请求次数**。
+   *
+   * `requests` 必须显式传——探测是「N 个账号各发一次真实请求」，而
+   * `record()` 默认每次调用只 `+1`。不传的话 18 次请求只记成 1 次，
+   * 页面上「请求次数」严重偏小，而积分与 token 却是对的。
+   *
+   * 用 `targets.length` 而不是成功数：**失败的那次也真实发了请求**，
+   * 上游照样计入额度。按「实际发生了几次上游调用」记才是对的。
+   */
   deps.spend?.record({
     credit: total.credit,
     inputTokens: total.inputTokens,
     outputTokens: total.outputTokens,
     thinkingTokens: total.thinkingTokens,
     cacheHitTokens: total.cacheHitTokens,
+    requests: targets.length,
   })
 
   const summary = Object.values(results).reduce<Record<string, number>>((acc, result) => {
