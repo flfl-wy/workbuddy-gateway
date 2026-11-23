@@ -579,14 +579,31 @@ export const SCRIPT = `
     accessKeyCopy.addEventListener('click', function(){
       var value = accessKey.getAttribute('data-value') || '';
       if (!value) return;
-      if (navigator.clipboard) {
-        navigator.clipboard.writeText(value).then(function(){
+      /**
+       * 用共用的 gwCopyText（三级降级），不再自己判断 navigator.clipboard。
+       *
+       * 原来这里只有一步：if (navigator.clipboard) writeText(...) else 提示
+       * 手动选中。服务器上是非安全上下文，writeText 必然被拒，于是永远
+       * 走到「请手动选中」——而它连文本都没帮你选。
+       *
+       * 现在失败时**至少把 key 选中**，用户直接 Ctrl+C 就行。
+       */
+      gwCopyText(value).then(function(ok){
+        if (ok) {
           accessKeyCopy.textContent = '已复制';
           setTimeout(function(){ accessKeyCopy.textContent = '复制'; }, 1500);
-        }).catch(function(){ accessKeyCopy.textContent = '复制失败'; });
-      } else {
-        accessKeyCopy.textContent = '请手动选中';
-      }
+          return;
+        }
+        // 全部降级都失败：选中文本，给可操作的提示。
+        try {
+          var range = document.createRange();
+          range.selectNodeContents(accessKey);
+          var sel = window.getSelection();
+          if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+        } catch { /* 选中失败也不影响提示 */ }
+        accessKeyCopy.textContent = '已选中，按 Ctrl+C';
+        setTimeout(function(){ accessKeyCopy.textContent = '复制'; }, 3000);
+      });
     });
   }
 
@@ -699,6 +716,54 @@ export const SCRIPT = `
     copyToastTimer = setTimeout(function(){ copyToast.hidden = true; }, 1500);
   }
 
+  /**
+   * 把文本写进剪贴板，返回是否成功。**所有复制入口共用这一个函数。**
+   *
+   * ## 为什么必须共用
+   *
+   * 原来有两个互不相干的复制实现：
+   * - 通用图标按钮（Base URL）：现代 API → execCommand → 选中文本
+   * - API key 按钮：只有现代 API，失败就提示「请手动选中」或「复制失败」
+   *
+   * 于是服务器上（非安全上下文）只有前者能用，后者永远失败。用户报了
+   * 「复制 apikey 的按钮点击后提示请手动选中」。
+   *
+   * 这类「同一件事写两遍、只修了一处」的缺陷，只有共用实现才能根治。
+   */
+  function gwExecCopy(text){
+    try {
+      var area = document.createElement('textarea');
+      area.value = text;
+      // 不能 display:none —— 那样它不可选中，execCommand 会失败。
+      area.style.position = 'fixed';
+      area.style.left = '-9999px';
+      area.setAttribute('readonly', '');
+      document.body.appendChild(area);
+      area.select();
+      area.setSelectionRange(0, text.length);
+      var ok = document.execCommand('copy');
+      document.body.removeChild(area);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 复制文本，带三级降级；返回 Promise<boolean>。
+   *
+   * 1. navigator.clipboard（安全上下文才可用）
+   * 2. execCommand('copy')（非安全上下文唯一可行）
+   * 3. 全都失败 → 返回 false，由调用方给出**可操作**的提示
+   */
+  function gwCopyText(text){
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).then(function(){ return true; })
+        .catch(function(){ return gwExecCopy(text); });
+    }
+    return Promise.resolve(gwExecCopy(text));
+  }
+
   document.addEventListener('click', function(ev){
     var target = ev.target;
     // 点在 svg / path 上时 target 不是按钮，用 closest 往上找。
@@ -776,27 +841,8 @@ export const SCRIPT = `
      * 剪贴板的方式，所有主流浏览器仍然支持。所以先用它，实在不行再退回
      * 选中文本。
      */
-    var execCopy = function(text){
-      try {
-        var area = document.createElement('textarea');
-        area.value = text;
-        // 不能 display:none —— 那样它不可选中，execCommand 会失败。
-        area.style.position = 'fixed';
-        area.style.left = '-9999px';
-        area.setAttribute('readonly', '');
-        document.body.appendChild(area);
-        area.select();
-        area.setSelectionRange(0, text.length);
-        var ok = document.execCommand('copy');
-        document.body.removeChild(area);
-        return ok;
-      } catch {
-        return false;
-      }
-    };
-
     // 顺序：现代 API → execCommand → 选中文本。
-    var viaExec = function(){ return execCopy(value) ? copied() : manual(); };
+    var viaExec = function(){ return gwExecCopy(value) ? copied() : manual(); };
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(value).then(copied).catch(viaExec);
     } else {

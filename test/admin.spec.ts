@@ -4236,3 +4236,65 @@ describe('局域网地址探测：私网优先，不用 UDP 选路', () => {
     expect(html).toMatch(/data-served-host="10\.11\.139\.143:8099"/)
   })
 })
+
+describe('复制实现必须共用（API key 按钮曾单独写一份）', () => {
+  /**
+   * 用户报：「服务器上复制 apikey 的按钮点击后提示『请手动选中』」。
+   *
+   * 根因：项目里有两个互不相干的复制实现——
+   * - 通用图标按钮（Base URL）：现代 API → execCommand → 选中文本
+   * - **API key 按钮**：只有现代 API，else 分支就是「请手动选中」
+   *
+   * 服务器是非安全上下文，`navigator.clipboard.writeText` 必然被拒，
+   * 所以只有前者能用。我上一轮只修了前者。
+   *
+   * 现在两处共用 `gwCopyText`（三级降级）。
+   */
+  const readScript = async (): Promise<string> => {
+    const { readFile } = await import('node:fs/promises')
+    return await readFile(new URL('../src/admin/client-script.ts', import.meta.url), 'utf8')
+  }
+
+  it('存在共用的 gwCopyText 与 gwExecCopy', async () => {
+    const code = await readScript()
+    expect(code).toContain('function gwExecCopy')
+    expect(code).toContain('function gwCopyText')
+    // gwCopyText 必须包含 execCommand 降级
+    const at = code.indexOf('function gwCopyText')
+    const fn = code.slice(at, at + 700)
+    /**
+     * 断言 catch 分支里**真的调用** gwExecCopy，而不只是「出现过这个词」。
+     * 上一版只查 toContain，把 `catch(function(){ return false; })` 这种
+     * 破坏放过了。
+     */
+    expect(fn, 'catch 里必须降级到 gwExecCopy')
+      .toMatch(/catch\(function\(\)\s*\{\s*return gwExecCopy\(text\);\s*\}\)/)
+  })
+
+  it('API key 按钮用 gwCopyText，不再自己判断 clipboard', async () => {
+    const code = await readScript()
+    const at = code.indexOf('if (accessKeyCopy && accessKey)')
+    expect(at).toBeGreaterThan(-1)
+    const block = code.slice(at, at + 1600)
+    expect(block, '要用共用函数').toContain('gwCopyText(value)')
+    // 不该再有裸的 writeText 分支
+    expect(block, '不该自己写 writeText').not.toContain('navigator.clipboard.writeText')
+  })
+
+  it('API key 复制失败时至少把 key 选中（而不是只说「请手动选中」）', async () => {
+    const code = await readScript()
+    const at = code.indexOf('if (accessKeyCopy && accessKey)')
+    const block = code.slice(at, at + 1600)
+    expect(block, '失败要真的选中').toContain('selectNodeContents')
+    // 提示要可操作
+    expect(block).toContain('已选中，按 Ctrl+C')
+  })
+
+  it('通用图标按钮也走同一个 gwCopyText', async () => {
+    const code = await readScript()
+    const at = code.indexOf('var viaExec = function()')
+    expect(at).toBeGreaterThan(-1)
+    const block = code.slice(at - 100, at + 300)
+    expect(block, '要复用 gwCopyText').toContain('gwExecCopy')
+  })
+})
