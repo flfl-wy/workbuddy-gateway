@@ -1,0 +1,43 @@
+{
+  "name": "workbuddy-agent-gateway",
+  "version": "0.1.0",
+  "description": "把本机登录的 WorkBuddy 积分暴露成本地任意 Agent 都能调用的 OpenAI / Anthropic 兼容 API",
+  "type": "module",
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "main": "lib/main.js",
+  "types": "lib/main.d.ts",
+  "bin": {
+    "workbuddy-gateway": "lib/main.js"
+  },
+  "files": [
+    "lib",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm run build && npm test",
+    "start": "node lib/main.js",
+    "sync:upstream": "node scripts/sync-upstream.mjs"
+  },
+  "dsh": {
+    "gateway": {
+      "upstreamPackage": "dsh-connect-workbuddy",
+      "upstreamVersionTested": "5.25.2"
+    }
+  },
+  "dependencies": {
+    "dsh-connect-workbuddy": "5.25.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.8"
+  },
+  "license": "MIT",
+  "private": true
+}
