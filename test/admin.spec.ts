@@ -4090,3 +4090,64 @@ describe('柱状图按指标值画柱，不看 requests', () => {
     expect(Number(m![1])).toBeGreaterThanOrEqual(1)
   })
 })
+
+describe('无凭据时仍能启动（部署到新服务器的前提）', () => {
+  /**
+   * 部署到服务器时，账号必须通过管理页「扫码登录」添加——而管理页是本服务
+   * 自己提供的。原来的行为是「凭据缺失 → 直接退出」，形成死循环：
+   *
+   *   不启动 → 登录不了 → 永远启动不了
+   *
+   * 所以改为「警告并继续启动」：管理页可用，推理接口返回明确错误。
+   */
+  it('main.ts 不再因凭据缺失而 exit', async () => {
+    const { readFile } = await import('node:fs/promises')
+    const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8')
+    const at = source.indexOf('await runtime.ready()')
+    expect(at).toBeGreaterThan(-1)
+    // 取 ready() 之后的 1200 字符作为 catch 块范围
+    const block = source.slice(at, at + 1600)
+    /**
+     * 关键：catch 里不能再有 `process.exitCode = 1`。
+     * 那样会在凭据缺失时阻止服务启动。
+     */
+    expect(block, 'catch 里不该再设置失败退出码')
+      .not.toMatch(/catch[\s\S]{0,600}process\.exitCode\s*=\s*1/)
+    // 必须仍报告问题（不能静默）
+    expect(block).toContain('警告')
+  })
+
+  it('accounts() 失败时退回空数组，不阻止启动', async () => {
+    const { readFile } = await import('node:fs/promises')
+    const source = await readFile(new URL('../src/main.ts', import.meta.url), 'utf8')
+    // 找到 accounts 的赋值处
+    const at = source.indexOf('let accounts')
+    expect(at, '应当用 let 而不是 const（要能降级为空数组）').toBeGreaterThan(-1)
+    const block = source.slice(at, at + 900)
+    expect(block, 'accounts 要在 try 里').toContain('try')
+    expect(block, '失败时保持空数组').toMatch(/catch[\s\S]{0,300}读取账号列表失败/)
+  })
+
+  it('管理页在无账号时仍能渲染（空表而不是崩溃）', () => {
+    const zero = { credit: 0, inputTokens: 0, outputTokens: 0, thinkingTokens: 0, cacheHitTokens: 0, requests: 0 }
+    const html = renderPage({
+      checkin: { autoEnabled: false, hour: 8, checkedToday: 0, totalAccounts: 0 },
+      capability: {
+        allowImages: true, channelPerturbation: 'failure', keepPromptLast: false,
+        usageIdentity: false, stableConversationId: false, cnBase: '', probeModel: '',
+      },
+      generatedAtMs: 1, gateway: { version: 'v', pid: 1, uptimeMs: 1, nodeVersion: 'n' },
+      upstream: { package: 'p', version: '1', chunk: 'c', aliasCount: 1, root: '/' },
+      region: 'cn', switches: { enabled: true, poolMemberCount: 0 }, poolMembers: [],
+      creditsSummary: { measured: 0, failed: 0, total: 0, expiringSoon: 0 },
+      config: { listen: '0.0.0.0:8099', listenIsLoopback: false, entries: [], token: { configured: true, length: 48 } },
+      models: [], accounts: [],
+      pool: { enabled: true, probeOrigin: 'gateway', probesRead: 0, storePath: '/p', usable: 0, excluded: 0 },
+      spend: { today: zero, day: 'd', recent: [] },
+      routes: [],
+    })
+    // 空账号表仍要有扫码登录入口
+    expect(html).toContain('gw-login-start')
+    expect(html).toContain('扫码登录')
+  })
+})

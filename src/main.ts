@@ -186,19 +186,52 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
     region: config.account.region,
     upstreamConfig: config.upstream,
   })
+  /**
+   * 自检凭据。
+   *
+   * ## 为什么失败不再退出
+   *
+   * 原来的行为是 `process.exitCode = 1; return`——没有账号就不启动。
+   *
+   * 但部署到新服务器时，**账号必须通过管理页「扫码登录」添加**（服务器上
+   * 没有 WorkBuddy 桌面 App）。而管理页是这台服务器自己提供的服务——
+   * 不启动就登录不了，登录不了就永远启动不了，形成死循环。
+   *
+   * 所以改成：凭据缺失时**警告并继续启动**，管理页照常可用（扫码登录、
+   * 看配置、看日志），但推理接口会返回明确错误（见下面的 `credentialMissing`）。
+   *
+   * ## 为什么仍要检查
+   *
+   * 完全跳过检查会让「配置写错」变成运行时莫名其妙失败。这里检查并**报告**，
+   * 只是不阻止启动。
+   */
+  const startedAt = Date.now()
+  let credentialMissing = false
   try {
     await runtime.ready()
   } catch (error) {
+    credentialMissing = true
     process.stderr.write(
-      `[gateway] 无法从 WorkBuddy 读取凭据（region=${config.account.region}）：\n${String(error)}\n\n`
-      + '这通常是「桌面 App 没登录」或「凭据字段已加密但 App 不在场」。\n'
-      + '请先用 `dsh plugin --profile desktop exec dsh-connect-workbuddy doctor` 确认上游状态。\n',
+      `[gateway] 警告：无法从 WorkBuddy 读取凭据（region=${config.account.region}）：\n${String(error)}\n\n`
+      + '网关会继续启动，但**推理接口暂不可用**，直到添加至少一个账号。\n'
+      + '请在管理页用「扫码登录」添加账号：http://<本机地址>:' + String(config.listen.port) + '/admin\n'
+      + '（若靠桌面 App 登录，请先用 `dsh plugin --profile desktop exec dsh-connect-workbuddy doctor` 确认上游状态。）\n',
     )
-    process.exitCode = 1
-    return
   }
-  const accounts = await runtime.accounts()
-  logger.info(`区域 ${config.account.region}：找到 ${String(accounts.length)} 个账号`)
+
+  /** 账号列表。凭据不可用时为空数组，不抛错——管理页要能渲染空表。 */
+  let accounts: Awaited<ReturnType<typeof runtime.accounts>> = []
+  if (!credentialMissing) {
+    try {
+      accounts = await runtime.accounts()
+      logger.info(`区域 ${config.account.region}：找到 ${String(accounts.length)} 个账号`)
+    } catch (error) {
+      process.stderr.write(`[gateway] 警告：读取账号列表失败：${String(error)}\n`)
+    }
+  } else {
+    logger.warn(`区域 ${config.account.region}：没有可用凭据，等待在管理页添加账号`)
+  }
+  void startedAt
 
   // 第三步：建服务器。
   /**
