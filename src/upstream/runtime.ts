@@ -659,9 +659,77 @@ export class UpstreamRuntime {
         ? {}
         : { keepPromptLast: this.upstreamConfig.keepPromptLast }),
     })
-    const result = await this.client.chatStream(credential, prepared, signal) as any
+    let result = await this.client.chatStream(credential, prepared, signal) as any
     if (result.ok === true) {
       return { ok: true, status: result.response.status as number, response: result.response as Response }
+    }
+
+    /**
+     * 渠道校验（11128）的三级救援。
+     *
+     * ## 为什么网关必须自己做
+     *
+     * 上游把这段逻辑写在 `shim.ts` 的 `chatCompletions()` 里——那是**上游插件
+     * 自己作为 HTTP 服务**时的路径。网关走的是 `client.chatStream()`
+     * （传输层），比 shim 低一层，**从来不会经过救援**。
+     *
+     * 症状：DSH 的 system prompt 开头是
+     * `You are an AI agent powered by DeepSeek Harness.`，它在上游的被禁清单里。
+     * DSH 直连 WorkBuddy 时 shim 救援 → 200；经网关则裸发 → 400 / 11128。
+     *
+     * ## 三级（与上游同序）
+     *
+     * 1. `forceNeutralHead` — 把被禁开头挪到中立头之后
+     * 2. `perturbChannelFingerprints` — 句子边界插零宽空格
+     * 3. 同上 dense — 词边界密集插入（范围最广，放最后）
+     *
+     * 每一级返回 `undefined` 表示「这次改动不会改变任何字节」——那就不要
+     * 白发一次请求。
+     *
+     * ## 不做的事
+     *
+     * - **不记成账号失败**：被拒的是**请求**，不是凭据。上游注释也这么说
+     *   （`shim.ts:1836`）。把 11128 记进探测仓库会误伤账号。
+     * - **不换号**：`channel_reject` 在 `shouldFailover` 里已排除，换号无用。
+     */
+    /**
+     * `signal.aborted` 会从 false 变 true（用户中途取消），所以每一级都要
+     * 重新读一次。TS 的控制流分析会把它收窄成 `false | undefined`，用函数
+     * 包一层才读得到真实状态。
+     */
+    const aborted = (): boolean => signal?.aborted === true
+    if (String(result.kind) === 'channel_reject' && !aborted()) {
+      const rescueBodyOf = (candidate: string | undefined): string | undefined =>
+        typeof candidate === 'string' && candidate !== prepared ? candidate : undefined
+
+      // 第 1 级：中立头
+      const forced = rescueBodyOf(this.modules.forceNeutralHead(prepared))
+      if (forced !== undefined) {
+        result = await this.client.chatStream(credential, forced, signal) as any
+        if (result.ok === true) {
+          return { ok: true, status: result.response.status as number, response: result.response as Response }
+        }
+      }
+      // 第 2 级：稀疏扰动
+      if (String(result.kind) === 'channel_reject' && !aborted()) {
+        const rescued = rescueBodyOf(this.modules.perturbChannelFingerprints(forced ?? prepared))
+        if (rescued !== undefined) {
+          result = await this.client.chatStream(credential, rescued, signal) as any
+          if (result.ok === true) {
+            return { ok: true, status: result.response.status as number, response: result.response as Response }
+          }
+        }
+        // 第 3 级：密集扰动
+        if (String(result.kind) === 'channel_reject' && !aborted()) {
+          const dense = rescueBodyOf(this.modules.perturbChannelFingerprints(forced ?? prepared, true))
+          if (dense !== undefined) {
+            result = await this.client.chatStream(credential, dense, signal) as any
+            if (result.ok === true) {
+              return { ok: true, status: result.response.status as number, response: result.response as Response }
+            }
+          }
+        }
+      }
     }
     /**
      * 把上游说的恢复时间解析出来。

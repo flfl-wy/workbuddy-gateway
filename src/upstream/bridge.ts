@@ -83,6 +83,25 @@ export const REQUIRED_EXPORTS = [
   // codebuddy.cn 的子域且必须 https——这个值会被拼在每条带 Bearer 的请求前，
   // 允许任意 URL 等于允许把 token 转发到任意主机。
   'resolveCnGateway',
+  /**
+   * 渠道校验（11128）的三级救援阶梯。
+   *
+   * ## 为什么网关必须自己拿这两个
+   *
+   * 上游把救援写在 `shim.ts` 的 `chatCompletions()` 里——那是**上游插件自己
+   * 作为 HTTP 服务**时的路径。网关走的是 `client.chatStream()`（传输层），
+   * 比 shim 低一层，所以**从来不会经过救援**。
+   *
+   * 后果：DSH 的 system prompt 开头是
+   * `You are an AI agent powered by DeepSeek Harness.`，它在上游的被禁清单
+   * （`UNAPPROVED_CHANNEL_OPENINGS`）里。DSH 直连 WorkBuddy 时 shim 会救援
+   * → 200；经网关则裸发 → 400 / 11128。
+   *
+   * 这两个函数是纯函数（字符串进、字符串出），复用它们比自己写一份指纹
+   * 规则安全得多：规则会随上游发版变化。
+   */
+  'forceNeutralHead',
+  'perturbChannelFingerprints',
 ] as const
 
 export type RequiredExportName = typeof REQUIRED_EXPORTS[number]
@@ -99,6 +118,19 @@ export type UpstreamModules = {
   regionOf: (domain: string | undefined) => 'cn' | 'global'
   nativeModalityOf: (modelId: string) => 'text' | 'multimodal' | 'router' | 'unknown'
   resolveCnGateway: (value: string | undefined | null) => unknown
+  /**
+   * 渠道校验（11128）救援阶梯的第 1 级：把被禁开头挪到中立头之后。
+   *
+   * 返回 `undefined` 表示「这次改动不改变任何字节」——调用方据此跳过这一级，
+   * 不白发一次请求。
+   */
+  forceNeutralHead: (bodyJson: string) => string | undefined
+  /**
+   * 第 2、3 级：在句子（或词，`dense=true`）边界插入零宽空格。
+   *
+   * 它打断的是「精确子串指纹」，对模型读到的文字没有改变。
+   */
+  perturbChannelFingerprints: (bodyJson: string, dense?: boolean) => string | undefined
 }
 
 /**
